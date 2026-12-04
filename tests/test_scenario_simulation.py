@@ -101,3 +101,36 @@ def test_missing_hvf_request_time_does_not_fall_back_to_pickup(tmp_path):
     trips = load_trips_for_simulation(path, zones, sim_start=start)
     assert trips["provider"].tolist() == ["lyft", "yellow"]
     assert trips["request_time_seconds"].tolist() == [120, 600]
+
+
+def test_fare_and_miles_reach_the_request(tmp_path):
+    start = DAY + pd.Timedelta(hours=11)
+    zones = tmp_path / "map.json"
+    zones.write_text(json.dumps({1: [0, 0], 2: [0, 1]}), encoding="utf-8")
+    columns = {
+        "request_datetime": [start, start + pd.Timedelta(seconds=60)],
+        "PULocationID": [1, 1], "DOLocationID": [2, 2], "provider": ["uber", "lyft"],
+    }
+    path = tmp_path / "priced.parquet"
+    pd.DataFrame({
+        **columns, "base_passenger_fare": [18.25, None], "trip_miles": [2.5, None],
+    }).to_parquet(path, index=False)
+    trips = load_trips_for_simulation(path, zones, sim_start=start)
+    assert trips["base_passenger_fare"].tolist()[0] == 18.25
+    assert trips["trip_miles"].tolist()[0] == 2.5
+
+    class NoAssignments:
+        def match(self, drivers, requests, context):
+            return []
+
+    env = MatchingEnv(NoAssignments(), SimConfig(n_drivers=1), trips_df=trips)
+    env.run(2)
+    priced, unpriced = env.requests["r1"], env.requests["r2"]
+    assert (priced.fare, priced.trip_miles) == (18.25, 2.5)
+    assert (unpriced.fare, unpriced.trip_miles) == (None, None)
+
+    # A source without the columns still loads; the values are just unknown.
+    bare = tmp_path / "bare.parquet"
+    pd.DataFrame(columns).to_parquet(bare, index=False)
+    trips = load_trips_for_simulation(bare, zones, sim_start=start)
+    assert trips[["base_passenger_fare", "trip_miles"]].isna().all().all()

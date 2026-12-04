@@ -13,6 +13,7 @@ Architecture overview
   DriverStatus        -- enum: IDLE | ENROUTE_PICKUP | ON_TRIP
   RequestStatus       -- enum: WAITING | ASSIGNED | PICKED_UP | COMPLETED | EXPIRED
   Driver              -- mutable driver state (dataclass)
+  DriverProfile       -- a driver's own preferences (env/driver_preferences.py)
   PassengerRequest    -- mutable request state (dataclass)
   MatchingContext     -- read-only view passed to matchers each step
   MatchingEnv         -- simulation engine
@@ -47,6 +48,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config.paths import MANHATTAN_TRIPS, ZONE_GRID_MAP
+from env.driver_preferences import DriverProfile, FleetPreferences, assign_profiles
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +65,8 @@ class SimConfig:
     timestep: int = 60          # seconds per simulation step
     driver_speed: int = 1       # grid cells per step (Manhattan distance)
     request_timeout: Optional[int] = None  # seconds; None = no timeout
+    # How per-driver preferences are spread across the fleet (see driver_preferences.py).
+    driver_preferences: FleetPreferences = FleetPreferences()
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +104,8 @@ class Driver:
     status: DriverStatus = DriverStatus.IDLE
     assigned_request_id: Optional[str] = None
     status_since: int = 0           # sim_time when status last changed
+    # The driver's own preferences; None for drivers built outside MatchingEnv.
+    profile: Optional[DriverProfile] = None
 
 
 @dataclass
@@ -115,6 +121,8 @@ class PassengerRequest:
     pickup: tuple[int, int]
     dropoff: tuple[int, int]
     request_time: float             # elapsed seconds when the request arrived
+    fare: Optional[float] = None        # base passenger fare in dollars; None if unknown
+    trip_miles: Optional[float] = None  # trip distance in miles; None if unknown
     status: RequestStatus = RequestStatus.WAITING
     assigned_driver_id: Optional[str] = None
     assignment_time: Optional[int] = None
@@ -291,6 +299,14 @@ class MatchingEnv:
             )
             for i in range(self.config.n_drivers)
         }
+        # Profiles come from their own seeded stream, so positions above are the
+        # same as in a run whose matcher ignores preferences.
+        fleet = list(self.drivers.values())
+        profiles = assign_profiles(
+            [d.position for d in fleet], self._seed, self.config.driver_preferences,
+        )
+        for driver, profile in zip(fleet, profiles):
+            driver.profile = profile
 
         self.requests = {}
         self._pending_trips = self._prepare_pending_trips()
@@ -428,6 +444,23 @@ class MatchingEnv:
                 detour_ratios.append((pickup_distances[r.id] + direct) / direct)
         traveled_pickup_distances = [pickup_distances[r.id] for r in picked_up if r.id in pickup_distances]
 
+        # Earnings are the base passenger fares of the trips a driver completed.
+        # Trips with no known fare count as zero.
+        earned = dict.fromkeys(self.drivers, 0.0)
+        for r in completed:
+            if r.fare is not None and r.assigned_driver_id in earned:
+                earned[r.assigned_driver_id] += r.fare
+        earnings = np.sort(np.array(list(earned.values()), dtype=float))
+        total_earnings = float(earnings.sum())
+        if len(earnings) and total_earnings > 0:
+            ranks = np.arange(1, len(earnings) + 1)
+            gini = float(
+                2 * (ranks * earnings).sum() / (len(earnings) * total_earnings)
+                - (len(earnings) + 1) / len(earnings)
+            )
+        else:
+            gini = nan
+
         return {
             **self._matcher_metrics,
             "n_requests_total": n_requests,
@@ -458,6 +491,13 @@ class MatchingEnv:
             "avg_wait_seconds": ratio(sum(completed_wait), len(completed_wait)),
             "order_response_rate": ratio(n_completed, n_completed + n_expired),
             "avg_detour_ratio": ratio(sum(detour_ratios), len(detour_ratios)),
+            "total_driver_earnings": total_earnings,
+            "avg_driver_earnings": float(earnings.mean()) if len(earnings) else nan,
+            "driver_earnings_std": float(earnings.std()) if len(earnings) else nan,
+            "driver_earnings_min": float(earnings[0]) if len(earnings) else nan,
+            "driver_earnings_max": float(earnings[-1]) if len(earnings) else nan,
+            # 0 = every driver earned the same, 1 = one driver earned everything.
+            "driver_earnings_gini": gini,
         }
 
     # ------------------------------------------------------------------
@@ -487,6 +527,8 @@ class MatchingEnv:
                 dropoff=(int(t["dropoff_row"]), int(t["dropoff_col"])),
                 provider=str(t.get("provider", "unknown")),
                 request_time=float(t["request_time_seconds"]),
+                fare=_optional_float(t.get("base_passenger_fare")),
+                trip_miles=_optional_float(t.get("trip_miles")),
             )
 
     def _create_request(
@@ -495,6 +537,8 @@ class MatchingEnv:
         dropoff: tuple[int, int],
         provider: str = "synthetic",
         request_time: Optional[float] = None,
+        fare: Optional[float] = None,
+        trip_miles: Optional[float] = None,
     ) -> PassengerRequest:
         if request_time is None:
             request_time = self.sim_time
@@ -511,6 +555,8 @@ class MatchingEnv:
             pickup=pickup,
             dropoff=dropoff,
             request_time=request_time,
+            fare=fare,
+            trip_miles=trip_miles,
             timeout=timeout,
         )
         self.requests[rid] = req
@@ -664,6 +710,11 @@ class MatchingEnv:
 # Movement utility
 # ---------------------------------------------------------------------------
 
+def _optional_float(value) -> Optional[float]:
+    """Return value as a float, or None when it is missing (None or NaN)."""
+    return None if value is None or pd.isna(value) else float(value)
+
+
 def _step_toward(
     pos: tuple[int, int],
     target: tuple[int, int],
@@ -710,6 +761,8 @@ def load_trips_for_simulation(
         request_time_seconds  -- elapsed seconds since the scenario or window start
         pickup_row, pickup_col, dropoff_row, dropoff_col  -- grid cells (int)
         provider              -- str
+        base_passenger_fare   -- float dollars, NaN when the source has no fare
+        trip_miles            -- float miles, NaN when the source has no distance
 
     Taxi-zone representative points approximate trip positions within a zone.
     They are NOT actual GPS pickup/drop-off coordinates.
@@ -741,6 +794,8 @@ def load_trips_for_simulation(
     }
 
     df = pd.read_parquet(trips_path)
+    for column in ("base_passenger_fare", "trip_miles"):
+        df[column] = pd.to_numeric(df[column], errors="coerce") if column in df.columns else nan
     prepared = {"request_datetime", "request_time_seconds"}.issubset(df.columns)
     if "request_datetime" in df.columns:
         request_at = pd.to_datetime(df["request_datetime"], errors="coerce", format="mixed")
@@ -791,11 +846,14 @@ def load_trips_for_simulation(
             "dropoff_row": do_r,
             "dropoff_col": do_c,
             "provider": trip["provider"],
+            "base_passenger_fare": trip["base_passenger_fare"],
+            "trip_miles": trip["trip_miles"],
         })
 
     return pd.DataFrame(rows, columns=[
         "request_time_seconds", "pickup_row", "pickup_col",
         "dropoff_row", "dropoff_col", "provider",
+        "base_passenger_fare", "trip_miles",
     ])
 
 

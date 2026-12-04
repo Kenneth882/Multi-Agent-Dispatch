@@ -4,6 +4,9 @@ AgentAuctionMatcher reproduces RegionalBiddingMatcher(mode="auction"), but each
 participant is a separate agent that only learns what arrives in its messages.
 Messages are delivered in memory, first in first out, within one process.
 
+With strategy="self_interested" the drivers stop bidding for the fleet and bid
+on what each request is worth to them (see SelfInterestedDriverAgent). The
+auctioneers and the messages are the same in both cases.
 """
 
 from __future__ import annotations
@@ -22,8 +25,12 @@ Region = tuple[int, int]
 
 @dataclass(frozen=True)
 class RequestInfo:
+    """What a driver is told about a request; drivers see nothing else."""
     id: str
     pickup: tuple[int, int]
+    dropoff: tuple[int, int]
+    provider: str
+    fare: float | None = None
 
 
 @dataclass(frozen=True)
@@ -120,7 +127,11 @@ BROKER = "broker"
 
 
 class DriverAgent:
-    """Knows its own position and prices nothing but its own surplus."""
+    """Knows its own position and prices nothing but its own surplus.
+
+    This is the cooperative driver: it bids the auctioneer's shared reward less
+    its pickup distance, so every driver wants every request it can reach.
+    """
 
     def __init__(self, driver, bus: MessageBus, pickup_distance: Callable,
                  max_pickup_distance: Optional[int], epsilon: float):
@@ -138,7 +149,8 @@ class DriverAgent:
             self.choices = []
             for request in message.requests:
                 distance = self.pickup_distance(self.driver, request)
-                if self.max_pickup_distance is None or distance <= self.max_pickup_distance:
+                within_cutoff = self.max_pickup_distance is None or distance <= self.max_pickup_distance
+                if within_cutoff and self._wants(request, distance):
                     self.choices.append((request.id, distance))
             farthest = max((distance for _, distance in self.choices), default=None)
             self.bus.send(self.name, sender, Eligibility(farthest))
@@ -154,7 +166,7 @@ class DriverAgent:
     def _decide(self, reward, prices):
         best_request, best, second = None, 0.0, 0.0  # idle is a free outside option
         for request_id, distance in self.choices:
-            surplus = reward - distance - prices.get(request_id, 0.0)
+            surplus = self._surplus(reward, request_id, distance, prices.get(request_id, 0.0))
             if surplus > best:
                 best_request, best, second = request_id, surplus, best
             elif surplus > second:
@@ -162,6 +174,54 @@ class DriverAgent:
         if best_request is None:
             return Pass()
         return Bid(best_request, best - second + self.epsilon)
+
+    def _wants(self, request: RequestInfo, distance: int) -> bool:
+        return True
+
+    def _surplus(self, reward: float, request_id: str, distance: int, price: float) -> float:
+        return reward - distance - price
+
+
+class SelfInterestedDriverAgent(DriverAgent):
+    """Bids what a request is worth to this driver, not to the fleet.
+
+    value = fare - cost_per_cell * pickup distance + home bonus if the trip ends
+    near home. Requests from a provider the driver does not serve, under its
+    minimum fare, or with no known fare are dropped before bidding. The shared
+    reward in YourTurn is ignored, so a request nobody values above its price
+    goes unassigned.
+    """
+
+    def __init__(self, driver, *args, **kwargs):
+        if driver.profile is None:
+            raise ValueError(f"driver {driver.id} has no profile to bid from")
+        super().__init__(driver, *args, **kwargs)
+        self.profile = driver.profile
+        self.values: dict[str, float] = {}
+
+    def receive(self, sender: str, message: object):
+        if isinstance(message, CallForBids):
+            self.values = {}
+        super().receive(sender, message)
+
+    def _wants(self, request: RequestInfo, distance: int) -> bool:
+        profile = self.profile
+        if request.fare is None or request.fare < profile.min_fare:
+            return False
+        if not profile.serves(request.provider):
+            return False
+        bonus = profile.home_bonus if profile.ends_near_home(request.dropoff) else 0.0
+        self.values[request.id] = request.fare - profile.cost_per_cell * distance + bonus
+        return True
+
+    def _surplus(self, reward: float, request_id: str, distance: int, price: float) -> float:
+        return self.values[request_id] - price
+
+
+DRIVER_STRATEGIES = {
+    "cooperative": DriverAgent,
+    "self_interested": SelfInterestedDriverAgent,
+}
 
 
 class _Auction:
@@ -345,19 +405,28 @@ class BrokerAgent(_Auctioneer):
 class AgentAuctionMatcher(BaseMatcher):
     """Run the regional auction as message-passing agents.
 
+    strategy picks how drivers bid: "cooperative" (the default) matches
+    RegionalBiddingMatcher exactly; "self_interested" has each driver bid from
+    its own profile, which needs drivers created by MatchingEnv.
     """
 
     def __init__(
         self, n_regions: int = 2, cross_region: bool = True, max_pickup_distance=None,
-        *, epsilon: float = 0.5, max_iterations: int = 10_000,
+        *, epsilon: float = 0.5, max_iterations: int = 10_000, strategy: str = "cooperative",
     ):
+        if strategy not in DRIVER_STRATEGIES:
+            raise ValueError(f"strategy must be one of {sorted(DRIVER_STRATEGIES)}")
+        self.strategy = strategy
         # The reference validates the options and defines the region boundaries.
         self.settings = RegionalBiddingMatcher(
             n_regions, cross_region, max_pickup_distance,
             epsilon=epsilon, max_iterations=max_iterations,
         )
         self.last_messages: list[Envelope] = []
+        # Both of these accumulate over the matcher's lifetime, so use a fresh
+        # matcher for each simulation run.
         self.message_counts: Counter[str] = Counter()
+        self.requests_bid_on: set[str] = set()  # IDs that drew at least one Bid
 
     def match(self, eligible_drivers, waiting_requests, context):
         stats = Counter({
@@ -383,7 +452,7 @@ class AgentAuctionMatcher(BaseMatcher):
             region = settings._region(driver.position, grid_size)
             driver_regions[driver.id] = region
             drivers_by_region[region].append(driver.id)
-            bus.register(DriverAgent(
+            bus.register(DRIVER_STRATEGIES[self.strategy](
                 driver, bus, context.pickup_distance,
                 settings.max_pickup_distance, settings.epsilon,
             ))
@@ -391,7 +460,9 @@ class AgentAuctionMatcher(BaseMatcher):
         for request in sorted(waiting_requests, key=lambda r: r.id):
             region = settings._region(request.pickup, grid_size)
             request_regions[request.id] = region
-            requests_by_region[region].append(RequestInfo(request.id, request.pickup))
+            requests_by_region[region].append(RequestInfo(
+                request.id, request.pickup, request.dropoff, request.provider, request.fare,
+            ))
 
         auctioneer = {
             "bus": bus, "stats": stats,
@@ -419,4 +490,7 @@ class AgentAuctionMatcher(BaseMatcher):
         context.matcher_metrics.update(stats)
         self.last_messages = bus.log
         self.message_counts.update(type(e.message).__name__ for e in bus.log)
+        self.requests_bid_on.update(
+            e.message.request_id for e in bus.log if isinstance(e.message, Bid)
+        )
         return assignments

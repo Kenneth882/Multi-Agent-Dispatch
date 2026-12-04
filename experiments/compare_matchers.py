@@ -14,15 +14,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config.paths import PROCESSED_DIR, RESULTS_DIR, ZONE_GRID_MAP
 from env.matching_env import MatchingEnv, SimConfig, load_trips_for_simulation, make_synthetic_trips
-from matching import CentralizedBatchMatcher, GreedyMatcher, RegionalBiddingMatcher, SparseMatcher
+from matching import (
+    AgentAuctionMatcher, CentralizedBatchMatcher, GreedyMatcher, RegionalBiddingMatcher, SparseMatcher,
+)
 
 GRID_SIZE = 10
-ALGORITHMS = ("greedy", "centralized_batch", "sparse", "regional")
+ALGORITHMS = (
+    "greedy", "centralized_batch", "sparse", "regional", "agent_auction", "agent_auction_selfish",
+)
+# agent_auction is the cooperative baseline for agent_auction_selfish: same agents,
+# same messages, same fleet and demand; only the drivers' bidding rule differs.
+AGENT_STRATEGIES = {"agent_auction": "cooperative", "agent_auction_selfish": "self_interested"}
+AUCTION_ALGORITHMS = ("regional", *AGENT_STRATEGIES)
 DISPLAY = {
     "greedy": "Greedy",
     "centralized_batch": "Centralized batch",
     "sparse": "Sparse",
     "regional": "Regional",
+    "agent_auction": "Agent auction",
+    "agent_auction_selfish": "Selfish agent auction",
 }
 COMPARISONS = {
     "n_assignments": "Successful assignments",
@@ -33,6 +43,10 @@ COMPARISONS = {
     "vehicle_utilization": "Driver utilization (%)",
     "total_matching_execution_seconds": "Matching wall time (ms)",
     "peak_matching_memory_bytes": "Peak traced memory (KiB)",
+    "n_requests_without_bid": "Requests with no bid",
+    "total_driver_earnings": "Driver earnings ($)",
+    "driver_earnings_std": "Earnings std across drivers ($)",
+    "driver_earnings_gini": "Earnings Gini",
 }
 SCALES = {
     "vehicle_utilization": 100,
@@ -51,6 +65,13 @@ def make_matcher(algorithm, cutoff, regional_options=None):
         return SparseMatcher(max_distance=distance)
     if algorithm == "regional":
         return RegionalBiddingMatcher(max_pickup_distance=cutoff, **(regional_options or {}))
+    if algorithm in AGENT_STRATEGIES:
+        options = dict(regional_options or {})
+        if options.pop("mode", "auction") != "auction":
+            raise ValueError(f"{algorithm} supports only the auction regional mode")
+        return AgentAuctionMatcher(
+            max_pickup_distance=cutoff, strategy=AGENT_STRATEGIES[algorithm], **options,
+        )
     raise ValueError(f"Unknown algorithm: {algorithm}")
 
 
@@ -65,15 +86,13 @@ def sample_requests(trips, rate, seed):
 
 def run_matcher(algorithm, cutoff, config, seed, trips, steps, measure_memory=True, *, regional_options=None):
     def run(profile):
-        return MatchingEnv(
-            make_matcher(algorithm, cutoff, regional_options), config, seed, trips,
-            profile_matching_memory=profile,
-        ).run(steps)
+        matcher = make_matcher(algorithm, cutoff, regional_options)
+        return matcher, MatchingEnv(matcher, config, seed, trips, profile_matching_memory=profile).run(steps)
 
-    result = run(False)
+    matcher, result = run(False)
     performance = result.performance.copy()
     if measure_memory:
-        profiled = run(True)
+        _, profiled = run(True)
         if result.metrics != profiled.metrics or result.events != profiled.events:
             raise RuntimeError(f"Memory replay changed {algorithm} outcomes")
         for key in ("peak_matching_memory_bytes", "matching_memory_profiled_timesteps"):
@@ -85,7 +104,17 @@ def run_matcher(algorithm, cutoff, config, seed, trips, steps, measure_memory=Tr
         or metrics["n_completed"] + metrics["n_expired"] + metrics["n_unfinished"] != len(trips)
     ):
         raise RuntimeError(f"Request counts did not reconcile for {algorithm}")
-    return {**metrics, **performance}
+    # Messages the agents actually exchanged, counted from the bus log.
+    counts = getattr(matcher, "message_counts", None)
+    messages = {} if counts is None else {
+        "messages_total": sum(counts.values()),
+        **{f"messages_{kind}": count for kind, count in sorted(counts.items())},
+    }
+    # Requests no driver ever bid on, counted from the Bid messages.
+    bid_on = getattr(matcher, "requests_bid_on", None)
+    if bid_on is not None:
+        messages["n_requests_without_bid"] = metrics["n_requests_total"] - len(bid_on)
+    return {**metrics, **performance, **messages}
 
 
 def write_comparisons(results, output, synthetic):
@@ -100,10 +129,12 @@ def write_comparisons(results, output, synthetic):
         values = [row[key] for key in ("scenario", "fleet_size", "sampling_percent", "seed", "pickup_cutoff_cells")]
         values.append(DISPLAY[row["algorithm"]])
         for key in COMPARISONS:
-            value = row[key]
+            value = row.get(key)
             if pd.isna(value):
                 values.append("—")
-            elif key in SCALES or key.startswith("avg_"):
+            elif key.startswith("n_"):
+                values.append(str(int(value)))
+            elif key in SCALES or isinstance(value, float):
                 values.append(f"{value * SCALES.get(key, 1):.2f}")
             else:
                 values.append(str(value))
@@ -111,10 +142,15 @@ def write_comparisons(results, output, synthetic):
     (output / "comparison.md").write_text("\n".join(table) + "\n", encoding="utf-8")
 
     for index, (scenario, scenario_rows) in enumerate(results.groupby("scenario", sort=False), start=1):
-        figure, axes = plt.subplots(4, 2, figsize=(13, 12), layout="constrained")
+        n_rows = (len(COMPARISONS) + 1) // 2
+        figure, axes = plt.subplots(n_rows, 2, figsize=(13, 3 * n_rows), layout="constrained")
+        for ax in axes.flat[len(COMPARISONS):]:
+            ax.set_visible(False)
         figure.suptitle(f"{title}\n{scenario} · bars show means across selected seeds")
         for ax, (metric, heading) in zip(axes.flat, COMPARISONS.items()):
             groups = ["fleet_size", "sampling_percent", "pickup_cutoff_cells"]
+            if metric not in scenario_rows:
+                scenario_rows = scenario_rows.assign(**{metric: float("nan")})
             values = scenario_rows.pivot_table(
                 index=groups, columns="algorithm", values=metric, aggfunc="mean", dropna=False,
             ).reindex(columns=list(scenario_rows["algorithm"].unique()))
@@ -189,11 +225,12 @@ def main(argv=None):
         "epsilon": args.auction_epsilon,
         "max_iterations": args.auction_max_iterations,
     }
-    if "regional" in args.algorithms:
-        try:
-            make_matcher("regional", None, regional_options)
-        except ValueError as exc:
-            parser.error(str(exc))
+    for algorithm in AUCTION_ALGORITHMS:
+        if algorithm in args.algorithms:
+            try:
+                make_matcher(algorithm, None, regional_options)
+            except ValueError as exc:
+                parser.error(str(exc))
 
     rows = []
     scenarios = args.scenarios or [None]
@@ -212,7 +249,7 @@ def main(argv=None):
             for fleet, cutoff in product(args.fleet_sizes, args.pickup_cutoffs):
                 config = SimConfig(grid_size=GRID_SIZE, n_drivers=fleet, timestep=60, request_timeout=args.timeout_seconds)
                 for algorithm in args.algorithms:
-                    options = {"regional_options": regional_options} if algorithm == "regional" else {}
+                    options = {"regional_options": regional_options} if algorithm in AUCTION_ALGORITHMS else {}
                     rows.append({
                         "scenario": label,
                         "scenario_file": scenario.as_posix() if scenario else "",

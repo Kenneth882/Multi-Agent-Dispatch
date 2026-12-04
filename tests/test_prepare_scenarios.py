@@ -135,3 +135,18 @@ def test_report_reconciles_counts_and_checks_sampling(tmp_path, monkeypatch):
         assert values[f"{label}_available_requests"] == "2"
         assert values[f"{label}_selected_requests"] == "1"
         assert values[f"{label}_fixed_seed_repeat_matches"] == "True"
+
+
+def test_fare_and_miles_are_carried_through_without_filtering(tmp_path):
+    parquet = tmp_path / "trips.parquet"
+    pd.DataFrame([
+        record(base_passenger_fare=12.5, trip_miles=1.5),
+        record(12, base_passenger_fare=-3.0, trip_miles=0.0),
+        record(13, base_passenger_fare=None, trip_miles=None),
+    ]).to_parquet(parquet, index=False)
+    requests, counts, _ = validate_requests(parquet, {1, 2}, {1: (0, 9), 2: (9, 0)})
+    assert counts["valid_pickup_and_dropoff_grid"] == 3
+    scenario = prepare_scenario(requests, WINDOWS["midday"], seed=42)
+    assert scenario["base_passenger_fare"].tolist()[:2] == [12.5, -3.0]
+    assert scenario["trip_miles"].tolist()[:2] == [1.5, 0.0]
+    assert scenario[["base_passenger_fare", "trip_miles"]].iloc[2].isna().all()

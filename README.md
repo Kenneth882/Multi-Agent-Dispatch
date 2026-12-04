@@ -253,6 +253,18 @@ For a follow-up with multiple seeds and a tighter shared cutoff, use a separate 
 python experiments/compare_matchers.py --scenarios data/processed/scenarios/midday.parquet data/processed/scenarios/peak.parquet --algorithms greedy centralized_batch sparse regional --fleet-sizes 20 40 --sampling-rates 1 2 5 --seeds 42 43 44 --pickup-cutoffs 3 --duration-minutes 180 --output-dir results/matcher_followup
 ```
 
+To measure the cost of self-interested drivers, run `agent_auction_selfish` beside `agent_auction`, its cooperative baseline. Both use the same seeded fleet, driver profiles and sampled demand; only the drivers' bidding rule differs. The selfish variant needs fares, so it requires scenario files regenerated with `base_passenger_fare`.
+
+```bash
+python experiments/compare_matchers.py --scenarios data/processed/scenarios/midday.parquet data/processed/scenarios/peak.parquet --algorithms agent_auction agent_auction_selfish --fleet-sizes 20 40 --sampling-rates 1 2 5 --seeds 42 43 44 --pickup-cutoffs 3 18 --duration-minutes 180 --output-dir results/self_interest_cost
+```
+
+To see which preference accounts for the cost, run the breakdown. It repeats the same grid with the self-interested rule alone, then with the minimum fare, home bonus and provider restriction switched on one at a time, and writes `summary.md`, `summary.csv`, `metrics.csv` and a chart to `results/self_interest_breakdown`.
+
+```bash
+python experiments/self_interest_breakdown.py
+```
+
 If TLC scenario files are unavailable, the following command exercises the runner and labels its outputs as synthetic.
 
 ```bash

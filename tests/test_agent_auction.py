@@ -183,3 +183,16 @@ def test_message_totals_accumulate_while_last_messages_resets():
 def test_invalid_configuration(options):
     with pytest.raises(ValueError):
         AgentAuctionMatcher(**options)
+
+
+def test_call_for_bids_carries_fare_dropoff_and_provider():
+    request = PassengerRequest("r0", "lyft", (0, 0), (3, 4), 0, fare=21.5)
+    matcher = AgentAuctionMatcher()
+    matcher.match([Driver("d0", (0, 0))], [request], MatchingContext(60, {}, {}, SimConfig()))
+    offered = {
+        info for e in matcher.last_messages if isinstance(e.message, CallForBids)
+        for info in e.message.requests
+    }
+    assert [(i.id, i.pickup, i.dropoff, i.provider, i.fare) for i in offered] == [
+        ("r0", (0, 0), (3, 4), "lyft", 21.5),
+    ]

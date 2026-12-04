@@ -28,6 +28,9 @@ TIMES = ["request_datetime", "pickup_datetime", "dropoff_datetime"]
 LOCATIONS = ["PULocationID", "DOLocationID"]
 LICENSE = "hvfhs_license_num"
 REQUIRED = [LICENSE, *TIMES, *LOCATIONS]
+# Carried through for driver valuations. Not used for filtering, so the request
+# set is the same with or without them; a missing value stays missing.
+TRIP_VALUE = ["base_passenger_fare", "trip_miles"]
 STAGES = [
     "original_monthly_records", "required_values_present", "parseable_timestamps",
     "january_18_requests", "uber_or_lyft", "manhattan_pickup", "manhattan_dropoff",
@@ -58,6 +61,7 @@ def validate_requests(path, manhattan, zone_map, batch_size=65_536):
     missing = set(REQUIRED) - set(source.schema_arrow.names)
     if missing:
         raise ValueError(f"Missing HVFHV columns: {sorted(missing)}")
+    kept = REQUIRED + [column for column in TRIP_VALUE if column in source.schema_arrow.names]
     candidates = []
     for batch in source.iter_batches(batch_size=batch_size):
         frame = batch.to_pandas()
@@ -85,9 +89,9 @@ def validate_requests(path, manhattan, zone_map, batch_size=65_536):
             candidates.append(frame.loc[mask])
 
     if candidates:
-        requests = pd.concat(candidates, ignore_index=True).drop_duplicates()[REQUIRED].copy()
+        requests = pd.concat(candidates, ignore_index=True).drop_duplicates()[kept].copy()
     else:
-        requests = pd.DataFrame(columns=REQUIRED)
+        requests = pd.DataFrame(columns=kept)
     counts["unique_records"] = len(requests)
     mapping_counts = Counter()
     keep = pd.Series(True, index=requests.index, dtype=bool)
