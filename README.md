@@ -312,3 +312,34 @@ The following small synthetic example exercises the auction and records counters
 ```bash
 python experiments/compare_matchers.py --synthetic --algorithms regional --regional-mode auction --regional-scope broker --regional-divisions 2 --auction-epsilon 0.5 --auction-max-iterations 10000 --fleet-sizes 2 --sampling-rates 5 --seeds 42 --pickup-cutoffs 3 --duration-minutes 10 --output-dir data/processed/regional_auction_smoke
 ```
+
+---
+
+## Dependencies
+
+This project uses the following open-source Python libraries, listed in [requirements.txt](requirements.txt). They are installed separately and are not distributed with this repository. Each library remains under its own license.
+
+| Library | Used for | License |
+| --- | --- | --- |
+| NumPy | Numerical computing | BSD 3-Clause |
+| Pandas | Data processing | BSD 3-Clause |
+| GeoPandas | Taxi zone geometry | BSD 3-Clause |
+| SciPy | Matching algorithms | BSD 3-Clause |
+| PyArrow | Reading Parquet trip records | Apache 2.0 |
+| Matplotlib | Charts and visualizations | Matplotlib License (PSF-based) |
+| PyTorch | Neural network models | BSD 3-Clause |
+| Gymnasium | Environment interface | MIT |
+| PettingZoo | Multi-agent environment interface | MIT |
+| Stable-Baselines3 | Reinforcement learning algorithms | MIT |
+| LIME | Model explanations | BSD 2-Clause |
+| pytest | Testing | MIT |
+
+## License
+
+The source code is licensed under the [MIT License](LICENSE).
+
+Our processed data, experiment results, tables and charts are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See [LICENSE-DATA.md](LICENSE-DATA.md) for details and suggested credit. The original NYC TLC trip records are not covered by this license and remain under the [NYC.gov terms of use](https://www.nyc.gov/home/terms-of-use.page).
+
+## Citation
+
+If you use this project, please cite it using the metadata in [CITATION.cff](CITATION.cff). GitHub also shows a "Cite this repository" button in the sidebar, generated from that file.

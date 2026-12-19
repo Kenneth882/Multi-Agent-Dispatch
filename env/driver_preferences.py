@@ -1,17 +1,4 @@
-"""Per-driver preferences for the self-interested (Level 2) auction.
 
-Every driver gets a DriverProfile when the fleet is created. The profiles are
-drawn from the simulation seed on a random stream of their own, so:
-
-  * the same seed always gives the same profiles, and
-  * drawing them does not disturb driver starting positions, which keeps a
-    self-interested run paired with the cooperative baseline on the same seed.
-
-Matchers that do not model preferences simply ignore Driver.profile.
-
-The default ranges in FleetPreferences are modelling assumptions, not values
-estimated from TLC data.
-"""
 
 from __future__ import annotations
 

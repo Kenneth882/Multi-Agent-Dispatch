@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this software or its results, please cite it as below."
+title: "Multi-Agent Dispatch"
+type: software
+authors:
+  - given-names: Sajid
+    family-names: Patwary
+  - given-names: Kenneth
+    family-names: Romero Linares
+repository-code: "https://github.com/Kenneth882/Multi-Agent-Dispatch"
+license: MIT
+abstract: >-
+  A ride-hailing dispatch simulator built on NYC TLC High Volume For-Hire
+  Vehicle trip records, comparing driver-request matching algorithms,
+  including exact sparse matching and a regional price auction.
+  Developed for CSC 59867 (Senior Project), 2026.
+keywords:
+  - ride-hailing
+  - dispatch
+  - matching
+  - multi-agent
+  - auction
+  - NYC TLC
